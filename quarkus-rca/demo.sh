@@ -15,6 +15,19 @@
 #               into the causa-rca namespace on the target cluster.
 #               Uses deploy-openshift.yaml when --target openshift is set.
 #
+#   Step 2b  — Deploys the spring-quarkus-perf workload (PostgreSQL + Quarkus
+#               app + Hyperfoil load Job) into its own namespace,
+#               spring-quarkus-perf-comparison. Manifests are cloned from
+#               SPRING_QUARKUS_URL @ SPRING_QUARKUS_BRANCH (default:
+#               joseph-cho-n/chaos-lab @ spring-quarkus-perf-comparison).
+#
+#               Steps 1.5 / 2 / 2b are controlled by two flags:
+#                 --workload quarkus-perf | spring-quarkus-perf
+#                                    deploy only that workload (default: both)
+#                 --skip-workload    deploy neither workload
+#               With -t, the selected workload(s) are removed, unless
+#               --skip-workload is also set (then they are left untouched).
+#
 #   Step 2.5 — Patches causa-backend with CAUSA_MCP_QUARKUS_METRICS_BASE_URL
 #
 #   Step 3   — Sources llm.env, creates credentials Secret, and pushes
@@ -94,6 +107,9 @@ TERMINATE=false
 DELETE_CLUSTER=false
 SKIP_INSTALLER=false
 SKIP_WORKLOAD=false
+# Which workload to deploy: quarkus-perf | spring-quarkus-perf | "" (both).
+# Ignored when SKIP_WORKLOAD=true.
+WORKLOAD=""
 DEMO_DIR="$SCRIPT_DIR/artifacts"
 
 WORKLOAD_APP_NAME="quarkus-perf"
@@ -110,6 +126,15 @@ CHAOS_LAB_URL="${CHAOS_LAB_URL:-https://github.com/causaai/chaos-lab.git}"
 CHAOS_LAB_BRANCH="${CHAOS_LAB_BRANCH:-main}"
 CHAOS_LAB_DIR="$DEMO_DIR/chaos-lab"
 QUARKUS_PERF_SUBDIR="quarkus-perf"
+
+# spring-quarkus-perf lives in a separate chaos-lab fork/branch. Its manifest
+# creates its own namespace (PostgreSQL + Quarkus app + Hyperfoil load Job).
+SPRING_QUARKUS_URL="${SPRING_QUARKUS_URL:-https://github.com/joseph-cho-n/chaos-lab.git}"
+SPRING_QUARKUS_BRANCH="${SPRING_QUARKUS_BRANCH:-spring-quarkus-perf-comparison}"
+SPRING_QUARKUS_DIR="$DEMO_DIR/chaos-lab-spring-quarkus"
+SPRING_QUARKUS_PERF_SUBDIR="spring-quarkus-perf-comparison"
+SPRING_QUARKUS_PERF_NAMESPACE="spring-quarkus-perf-comparison"
+export SPRING_QUARKUS_PERF_NAMESPACE
 
 # ---------------------------------------------------------------------------
 # Installer configuration
@@ -142,7 +167,7 @@ PORTFORWARD_PID_FILE="$DEMO_DIR/.portforward.pids"
 show_help() {
     echo "Quarkus RCA Demo Script"
     echo ""
-    echo "Usage: $0 [--target TARGET] [-n namespace] [--skill-path DIR] [-t] [--delete-cluster] [--skip-installer] [--skip-workload] [--installer-url URL] [--installer-branch BRANCH] [--chaos-lab-url URL] [--chaos-lab-branch BRANCH] [-h]"
+    echo "Usage: $0 [--target TARGET] [-n namespace] [--skill-path DIR] [-t] [--delete-cluster] [--skip-installer] [--skip-workload] [--workload NAME] [--installer-url URL] [--installer-branch BRANCH] [--chaos-lab-url URL] [--chaos-lab-branch BRANCH] [-h]"
     echo ""
     echo "Options:"
     echo "    --target TARGET          Target platform: kind, openshift, vm, etc. (default: kind)"
@@ -159,9 +184,16 @@ show_help() {
     echo "    --delete-cluster         Also delete the Kind cluster when terminating (kind target only)."
     echo "                             Must be used together with -t."
     echo "    --skip-installer         Skip running install.sh (use when stack is already deployed)"
-    echo "    --skip-workload          Skip cloning chaos-lab and deploying the quarkus-perf workload + load-gen"
+    echo "    --skip-workload          Skip cloning chaos-lab and deploying the workloads (quarkus-perf + load-gen,"
+    echo "                             spring-quarkus-perf). With -t the workloads are NOT removed."
     echo "                             (CAUSA_MCP_QUARKUS_METRICS_BASE_URL is still patched if a quarkus-perf"
     echo "                             Service already exists in the namespace)"
+    echo "    --workload NAME          Workload to deploy (and remove with -t): quarkus-perf | spring-quarkus-perf"
+    echo "                             Default: both. Ignored when --skip-workload is set."
+    echo "                             spring-quarkus-perf is deployed into its own namespace"
+    echo "                             (spring-quarkus-perf-comparison), cloned from SPRING_QUARKUS_URL @"
+    echo "                             SPRING_QUARKUS_BRANCH (default: joseph-cho-n/chaos-lab @"
+    echo "                             spring-quarkus-perf-comparison)."
     echo "    --installer-url URL      Git URL of the installer repo"
     echo "                             Default: https://github.com/causaai/installer"
     echo "    --installer-branch BRANCH  Branch to check out from the installer repo"
@@ -254,6 +286,13 @@ while [[ $# -gt 0 ]]; do
         --delete-cluster) [[ "$TERMINATE" == "true" ]] || { echo "ERROR: --delete-cluster requires -t" >&2; exit 1; }; DELETE_CLUSTER=true; shift ;;
         --skip-installer) SKIP_INSTALLER=true; shift ;;
         --skip-workload)  SKIP_WORKLOAD=true; shift ;;
+        --workload)
+            [[ -z "${2:-}" ]] && { echo "ERROR: value required for --workload" >&2; exit 1; }
+            case "$2" in
+                quarkus-perf|spring-quarkus-perf) WORKLOAD="$2" ;;
+                *) echo "ERROR: invalid --workload '$2' (expected: quarkus-perf or spring-quarkus-perf)" >&2; exit 1 ;;
+            esac
+            shift 2 ;;
         --installer-url)
             [[ -z "${2:-}" ]] && { echo "ERROR: value required for --installer-url" >&2; exit 1; }
             INSTALLER_URL="$2"; shift 2 ;;
@@ -459,7 +498,8 @@ if [[ "$TERMINATE" == "true" ]]; then
                 "$CAUSA_BACKEND_LOCAL_PORT" "$CAUSA_MCP_LOCAL_PORT"
         fi
 
-        terminate_demo "$NAMESPACE" "$DEMO_DIR" "$SKIP_INSTALLER" "$DELETE_CLUSTER" "$TARGET"
+        terminate_demo "$NAMESPACE" "$DEMO_DIR" "$SKIP_INSTALLER" "$DELETE_CLUSTER" "$TARGET" \
+            "$SKIP_WORKLOAD" "$WORKLOAD"
     fi
 
     # Remove causa-rca from all global MCP config files that exist.
@@ -724,9 +764,12 @@ if [[ "$TARGET" == "openshift" ]]; then
 fi
 
 if [[ "$SKIP_WORKLOAD" == "true" ]]; then
-    log_section "Step 1.5 / 2: quarkus-perf workload (Skipped — --skip-workload flag set)"
-    write_to_log_file "INFO" "quarkus-perf workload install skipped by user"
+    log_section "Step 1.5 / 2: workloads (Skipped — --skip-workload flag set)"
+    write_to_log_file "INFO" "quarkus-perf and spring-quarkus-perf workload install skipped by user"
 else
+
+# --workload unset → deploy both; otherwise deploy only the one requested.
+if [[ -z "$WORKLOAD" || "$WORKLOAD" == "quarkus-perf" ]]; then
 
 # ===========================================================================
 # Step 1.5: Clone chaos-lab and locate quarkus-perf manifests
@@ -876,7 +919,58 @@ else
     log_validation_success "load-gen job (skipped — manifest not found)"
 fi
 
-fi  # end: SKIP_WORKLOAD == false (Step 1.5 + Step 2)
+fi  # end: quarkus-perf (Step 1.5 + Step 2)
+
+if [[ -z "$WORKLOAD" || "$WORKLOAD" == "spring-quarkus-perf" ]]; then
+
+# ===========================================================================
+# Step 2b: Deploy spring-quarkus-perf workload
+# ===========================================================================
+# deployment.yaml creates its own namespace (spring-quarkus-perf-comparison)
+# containing PostgreSQL, the Quarkus app and a Hyperfoil load-generator Job,
+# so it is applied as-is (no namespace substitution / -n override).
+log_section "Step 2b: Deploying spring-quarkus-perf workload"
+
+start_spinner "Cloning spring-quarkus-perf (branch: $SPRING_QUARKUS_BRANCH)..."
+if ! clone_repo "$SPRING_QUARKUS_URL" "$SPRING_QUARKUS_DIR" "$SPRING_QUARKUS_BRANCH" \
+        2>&1 | sed 's/\x1b\[[0-9;]*m//g' >>"$LOG_FILE"; then
+    stop_spinner
+    log_error "Failed to clone spring-quarkus-perf from $SPRING_QUARKUS_URL (branch: $SPRING_QUARKUS_BRANCH)"
+    exit 1
+fi
+stop_spinner
+log_install_success "spring-quarkus-perf cloned (branch: $SPRING_QUARKUS_BRANCH)"
+
+SPRING_QUARKUS_MANIFEST="$SPRING_QUARKUS_DIR/$SPRING_QUARKUS_PERF_SUBDIR/deployment.yaml"
+if [[ ! -f "$SPRING_QUARKUS_MANIFEST" ]]; then
+    log_error "spring-quarkus-perf manifest not found: $SPRING_QUARKUS_MANIFEST"
+    exit 1
+fi
+
+start_spinner "Deploying spring-quarkus-perf workload..."
+if ! kubectl apply -f "$SPRING_QUARKUS_MANIFEST" >>"$LOG_FILE" 2>&1; then
+    stop_spinner
+    log_error "Failed to deploy spring-quarkus-perf workload (see $LOG_FILE)"
+    exit 1
+fi
+stop_spinner
+log_install_success "spring-quarkus-perf deployed to $SPRING_QUARKUS_PERF_NAMESPACE"
+
+start_spinner "Waiting for spring-quarkus-perf to be ready (up to 300s)..."
+if ! { wait_for_deployment "postgresql" "$SPRING_QUARKUS_PERF_NAMESPACE" 300 \
+        && wait_for_deployment "quarkus3-jvm" "$SPRING_QUARKUS_PERF_NAMESPACE" 300; } \
+        2>&1 | sed 's/\x1b\[[0-9;]*m//g' >>"$LOG_FILE"; then
+    stop_spinner
+    log_file_only "spring-quarkus-perf not ready within timeout — continuing"
+    log_validation_success "spring-quarkus-perf readiness (timed out — check: kubectl get pods -n $SPRING_QUARKUS_PERF_NAMESPACE)"
+else
+    stop_spinner
+    log_install_success "spring-quarkus-perf is ready"
+fi
+
+fi  # end: spring-quarkus-perf (Step 2b)
+
+fi  # end: SKIP_WORKLOAD == false
 
 # ===========================================================================
 # Step 2.5: Patch causa-backend with the quarkus-perf metrics base URL

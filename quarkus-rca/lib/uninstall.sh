@@ -16,6 +16,8 @@ if [[ -z "${DEMO_LOGGING_LIB_LOADED:-}" ]]; then
 fi
 
 WORKLOAD_APP_NAME="${WORKLOAD_APP_NAME:-quarkus-perf}"
+# The spring-quarkus-perf manifest creates and uses its own namespace.
+SPRING_QUARKUS_PERF_NAMESPACE="${SPRING_QUARKUS_PERF_NAMESPACE:-spring-quarkus-perf-comparison}"
 
 delete_manifest() {
     local manifest="$1"
@@ -42,6 +44,10 @@ terminate_demo() {
     local skip_installer="${3:-false}"
     local delete_cluster="${4:-false}"
     local target="${5:-kind}"
+    # skip_workload=true → workloads were not deployed by demo.sh, so leave them alone.
+    # workload: quarkus-perf | spring-quarkus-perf | "" (both)
+    local skip_workload="${6:-false}"
+    local workload="${7:-}"
 
     if [[ -z "$namespace" || -z "$demo_dir" ]]; then
         log_error "terminate_demo requires namespace and demo_dir"
@@ -50,9 +56,16 @@ terminate_demo() {
 
     log_file_only "TERMINATE MODE — namespace: $namespace"
 
-    # ── Step 1: Delete quarkus-perf workload + load-gen ──────────────────────
+    # ── Step 1: Delete workloads (quarkus-perf + load-gen, spring-quarkus-perf) ─
     # Done FIRST, before the installer teardown, while the cluster is still
     # fully operational and the namespace is guaranteed to exist.
+    # Skipped entirely when --skip-workload is set.
+    if [[ "$skip_workload" == "true" ]]; then
+        log_section "Deleting workloads (Skipped — --skip-workload flag set)"
+        log_file_only "Workload deletion skipped (--skip-workload)"
+    fi
+
+    if [[ "$skip_workload" != "true" && ( -z "$workload" || "$workload" == "quarkus-perf" ) ]]; then
     log_section "Deleting quarkus-perf workload"
 
     if check_namespace "$namespace"; then
@@ -91,6 +104,28 @@ terminate_demo() {
     else
         log_file_only "Namespace $namespace not found — skipping workload deletion"
         log_validation_success "quarkus-perf cleanup (skipped — namespace not found)"
+    fi
+    fi  # end: quarkus-perf deletion
+
+    if [[ "$skip_workload" != "true" && ( -z "$workload" || "$workload" == "spring-quarkus-perf" ) ]]; then
+        log_section "Deleting spring-quarkus-perf workload"
+        # The manifest owns its namespace (PostgreSQL, Quarkus app, load Job),
+        # so deleting the namespace removes everything it created.
+        if check_namespace "$SPRING_QUARKUS_PERF_NAMESPACE"; then
+            start_spinner "Deleting namespace ${SPRING_QUARKUS_PERF_NAMESPACE}..."
+            kubectl delete namespace "$SPRING_QUARKUS_PERF_NAMESPACE" \
+                --ignore-not-found=true --timeout=120s >>"$LOG_FILE" 2>&1
+            local _spring_rc=$?
+            stop_spinner
+            if [[ $_spring_rc -eq 0 ]]; then
+                log_install_success "spring-quarkus-perf workload deleted"
+            else
+                log_file_only "spring-quarkus-perf deletion encountered issues (rc=$_spring_rc) — continuing cleanup"
+            fi
+        else
+            log_file_only "Namespace $SPRING_QUARKUS_PERF_NAMESPACE not found — skipping spring-quarkus-perf deletion"
+            log_validation_success "spring-quarkus-perf cleanup (skipped — namespace not found)"
+        fi
     fi
 
     # ── Step 2: Run installer teardown via install.sh --terminate ────────────
